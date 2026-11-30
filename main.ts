@@ -1,69 +1,94 @@
-// Cutest Dog Picture Showdown — entrypoint (program/v1).
-//
-// The picture is pre-rendered at build time and committed as entry.png
-// next to this file. At grading time this script only copies that file
-// into the output directory and validates it. It never runs the
-// renderer, never spawns a subprocess, and never touches the network:
-// the grading sandbox is read-only, has no python3, and gives the
-// program 60 seconds on 1 CPU.
-
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const SOURCE = join(HERE, "entry.png");
+const WANTED_WIDTH = 1024;
+const WANTED_HEIGHT = 1024;
+const MAX_FILE_BYTES = 1048576;
+const PNG_MAGIC = Buffer.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+]);
 
-function fail(message) {
-  console.error(`entry: ${message}`);
+function abort(message: string): never {
+  throw new Error(message);
+}
+
+async function run(): Promise<void> {
+  // The picture lives next to this entrypoint, wherever the process
+  // happens to be launched from.
+  const ownDir = dirname(fileURLToPath(import.meta.url));
+  const sourcePath = join(ownDir, "entry.png");
+
+  const picture = await readFile(sourcePath);
+
+  if (picture.length === 0) {
+    abort(`entry.png is empty (${sourcePath})`);
+  }
+  if (picture.length > MAX_FILE_BYTES) {
+    abort(
+      `entry.png is ${picture.length} bytes, over the ${MAX_FILE_BYTES} byte limit`,
+    );
+  }
+
+  if (
+    picture.length < 8 ||
+    !picture.subarray(0, 8).equals(PNG_MAGIC)
+  ) {
+    abort("entry.png does not start with the 8-byte PNG signature");
+  }
+
+  // A PNG starts with: 8-byte signature, 4-byte chunk length,
+  // 4-byte chunk type ("IHDR"), then width and height as big-endian
+  // 32-bit values. The first chunk has to be IHDR.
+  if (picture.length < 24) {
+    abort("entry.png is too short to hold an IHDR chunk");
+  }
+  const firstChunk = picture.subarray(12, 16).toString("ascii");
+  if (firstChunk !== "IHDR") {
+    abort(`first PNG chunk is "${firstChunk}", expected "IHDR"`);
+  }
+
+  const width = picture.readUInt32BE(16);
+  const height = picture.readUInt32BE(20);
+  if (width !== WANTED_WIDTH || height !== WANTED_HEIGHT) {
+    abort(
+      `entry.png is ${width}x${height}, expected ${WANTED_WIDTH}x${WANTED_HEIGHT}`,
+    );
+  }
+
+  const sourceHash = createHash("sha256").update(picture).digest("hex");
+
+  const outDir =
+    process.env.MAKEFUN_OUTPUT_DIR ??
+    process.env.OUTPUT_DIR ??
+    "/output";
+  await mkdir(outDir, { recursive: true });
+
+  const outPath = join(outDir, "entry.png");
+  await writeFile(outPath, picture);
+
+  // Read the copy back and make sure it matches the source exactly.
+  const written = await readFile(outPath);
+  const writtenHash = createHash("sha256").update(written).digest("hex");
+  if (writtenHash !== sourceHash) {
+    abort(
+      `written entry.png sha256 ${writtenHash} does not match source ${sourceHash}`,
+    );
+  }
+  if (written.length !== picture.length) {
+    abort(
+      `written entry.png is ${written.length} bytes, expected ${picture.length}`,
+    );
+  }
+
+  console.log(`output: ${outPath}`);
+  console.log(`bytes: ${picture.length}`);
+  console.log(`dimensions: ${width}x${height}`);
+  console.log(`sha256: ${sourceHash}`);
+}
+
+run().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
   process.exit(1);
-}
-
-const outDir =
-  process.env.MAKEFUN_OUTPUT_DIR || process.env.OUTPUT_DIR || "/output";
-
-let png;
-try {
-  png = readFileSync(SOURCE);
-} catch {
-  fail(`cannot read ${SOURCE}`);
-}
-
-// Validate the PNG before writing anything out.
-const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-if (png.length < 33 || !png.subarray(0, 8).equals(PNG_MAGIC)) {
-  fail("entry.png is not a PNG file");
-}
-if (png.toString("ascii", 12, 16) !== "IHDR") {
-  fail("entry.png has no IHDR chunk");
-}
-const width = png.readUInt32BE(16);
-const height = png.readUInt32BE(20);
-if (width !== 1024 || height !== 1024) {
-  fail(`entry.png is ${width}x${height}, expected 1024x1024`);
-}
-if (png.length > 1024 * 1024) {
-  fail(`entry.png is ${png.length} bytes, over the 1 MiB limit`);
-}
-
-try {
-  mkdirSync(outDir, { recursive: true });
-} catch {
-  fail(`cannot create output directory ${outDir}`);
-}
-
-const target = join(outDir, "entry.png");
-try {
-  // Write fresh content rather than relying on copy semantics.
-  writeFileSync(target, png);
-} catch {
-  fail(`cannot write ${target}`);
-}
-
-// Prove the write landed intact.
-const written = readFileSync(target);
-if (!written.equals(png)) {
-  fail("output differs from entry.png");
-}
-
-console.log(`entry: wrote ${target} (${png.length} bytes, 1024x1024 PNG)`);
+});
